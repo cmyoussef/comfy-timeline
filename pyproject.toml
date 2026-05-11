@@ -1,0 +1,44 @@
+[build-system]
+requires = ["setuptools>=61", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "timelineanim"
+version = "0.1.0"
+description = "ComfyUI custom node — Maya Graph Editor-style timeline animation curve editor."
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [
+    { name = "FemtoStudio" },
+]
+dependencies = []
+
+[project.urls]
+Repository = "https://github.com/dneg/comfyui-timeline-animation"
+
+[project.optional-dependencies]
+test = [
+    "pytest",
+]
+
+# Registry-compliant metadata per ComfyUI's packaging guide. Required
+# if the pack is ever published to the official registry; harmless
+# otherwise (the file is also ignored at runtime by ComfyUI's loader,
+# which discovers nodes via __init__.py / comfy_entrypoint).
+[tool.comfy]
+PublisherId = "dneg"
+DisplayName = "Timeline Animation"
+requires-comfyui = ">=0.3.0"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["timelineanim*"]
+exclude = ["timelineanim_nodes*"]
+
+# importlib mode keeps pytest from walking up to the repo root and
+# importing the entry-point shim during collection — that shim pulls
+# ComfyUI's import chain, which isn't on sys.path in unit-test runs.
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+addopts = "--import-mode=importlib"
