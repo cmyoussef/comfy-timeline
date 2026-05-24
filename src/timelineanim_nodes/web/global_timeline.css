@@ -1,0 +1,135 @@
+/* ComfyTimeline — global bottom-panel bar.
+ *
+ * Layout only: the ruler and the range slider are <canvas> elements
+ * painted by global_timeline.js; CSS sizes the rows and styles the
+ * transport buttons + numeric fields. The bar is top-anchored inside
+ * whatever height the bottom panel gives it. */
+
+.comfy-timeline-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+  box-sizing: border-box;
+  padding: 8px 10px;
+  font: 11px var(--p-font-family, system-ui, sans-serif);
+  color: var(--fg-color, #ddd);
+  user-select: none;
+}
+
+/* ---- transport row ---------------------------------------------- */
+
+.comfy-timeline-transport {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.comfy-timeline-transport .ctl-group {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.comfy-timeline-transport .ctl-group.ctl-fields {
+  gap: 6px;
+}
+
+.comfy-timeline-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 26px;
+  height: 24px;
+  padding: 0 6px;
+  border: 1px solid var(--border-color, #444);
+  border-radius: 4px;
+  background: var(--comfy-input-bg, #2a2a2a);
+  color: var(--fg-color, #ddd);
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.comfy-timeline-btn:hover {
+  background: var(--border-color, #444);
+  color: #fff;
+}
+
+.comfy-timeline-btn.active {
+  background: #3a6ea5;
+  border-color: #4a9eff;
+  color: #fff;
+}
+
+.comfy-timeline-btn.play-btn {
+  min-width: 34px;
+  font-size: 14px;
+}
+
+.comfy-timeline-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--descrip-text, #aaa);
+  white-space: nowrap;
+}
+
+.comfy-timeline-field label {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  opacity: 0.75;
+}
+
+.comfy-timeline-field input {
+  width: 52px;
+  height: 22px;
+  box-sizing: border-box;
+  padding: 0 4px;
+  border: 1px solid var(--border-color, #444);
+  border-radius: 3px;
+  background: var(--comfy-input-bg, #1e1e1e);
+  color: var(--input-text, #ddd);
+  font: inherit;
+  text-align: right;
+}
+
+.comfy-timeline-field input.range-input {
+  width: 46px;
+}
+
+.comfy-timeline-field input:focus {
+  outline: 1px solid #4a9eff;
+  border-color: #4a9eff;
+}
+
+/* ---- canvases --------------------------------------------------- */
+
+.comfy-timeline-ruler {
+  display: block;
+  width: 100%;
+  height: 38px;
+  border: 1px solid var(--border-color, #3a3a3a);
+  border-radius: 4px;
+  background: #1b1b1b;
+  cursor: col-resize;
+}
+
+.comfy-timeline-range {
+  display: block;
+  width: 100%;
+  height: 18px;
+  border: 1px solid var(--border-color, #3a3a3a);
+  border-radius: 4px;
+  background: #161616;
+  cursor: pointer;
+}
+
+.comfy-timeline-sep {
+  width: 1px;
+  height: 18px;
+  background: var(--border-color, #444);
+  margin: 0 2px;
+}

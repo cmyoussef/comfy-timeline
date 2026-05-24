@@ -1,12 +1,21 @@
-// Entry point — wires the TimelineAnimation Python node to a DOM
-// widget hosting a 2D canvas curve view + a thin timeline strip.
-// Pan/zoom/frame-all live in interaction.js; rendering in
-// canvas_renderer.js; shared curve math in sampler.js. The cross-
-// node registry, ``chainCallback``, and base host styles live in
-// shared.js so the TimelineImageViewer can share them.
+// TimelineAnimation curve editor — node-hosted 2D Graph-Editor view.
+//
+// Global-timeline refactor: this node no longer owns a scrub strip or
+// any cross-node registry. It is now a CurveStore author + a model
+// subscriber:
+//   - registers its curve in window.ComfyTimeline.curves (keyed by
+//     node id) so the global bar shows its keys as merged ticks;
+//   - reads the playhead (currentFrame) and the anim range from the
+//     shared TimelineModel and mirrors them into its hidden
+//     start_frame / end_frame / current_frame widgets so Python
+//     execute() reads them exactly as before;
+//   - keeps the full 2D curve editing (pan/zoom/select/key drag/
+//     tangents) in interaction.js + canvas_renderer.js.
+// Scrubbing + range editing happen on the global bar (global_timeline.js).
 
 import { app } from "/scripts/app.js";
 import { chainCallback } from './shared.js';
+import { getTimeline, Curve } from './timeline_model.js';
 import { CanvasRenderer } from './canvas_renderer.js';
 import { Interaction } from './interaction.js';
 import { sampleAt } from './sampler.js';
@@ -56,48 +65,38 @@ ensureEditorStyles();
 app.registerExtension({
   name: 'TimelineAnimation',
 
-  // V3 lifecycle hook — fires once per node instance with the node
-  // already constructed and its widgets populated. Replaces the
-  // older ``beforeRegisterNodeDef`` + prototype.onNodeCreated
-  // chainCallback dance, which is now reserved for prototype-level
-  // patching.
   nodeCreated(node) {
     if (node.comfyClass !== 'TimelineAnimation') return;
 
-    // keys_store is a JSON blob the JS owns; no value in showing
-    // it as a raw string widget cluttering the node header.
-    const keysStoreWidget = node.widgets.find((w) => w.name === 'keys_store');
-    if (keysStoreWidget) keysStoreWidget.hidden = true;
+    // keys_store is a JSON blob the JS owns. start/end/current are
+    // driven by the global timeline model and read by Python — the
+    // user edits them on the global bar, not on the node — so all four
+    // are hidden from the node header.
+    const hideWidget = (name) => {
+      const w = node.widgets?.find((x) => x.name === name);
+      if (w) {
+        w.type = 'hidden';
+        w.hidden = true;
+        w.computeSize = () => [0, -4];
+      }
+    };
+    hideWidget('keys_store');
+    hideWidget('start_frame');
+    hideWidget('end_frame');
+    hideWidget('current_frame');
 
-    // ``Build from Input`` button — rebuilds keys_store from the
-    // values echoed by the Python execute (see ``baked_keys`` input
-    // + ``ui={...}`` payload). Stays a no-op until the workflow has
-    // run with the baked_keys slot wired. LiteGraph routes button
-    // widgets through the node header alongside the schema-defined
-    // widgets, no DOM layout work required.
-    node.addWidget(
-      'button',
-      'Build from Input',
-      null,
-      () => {
-        const editor = node.timelineEditor;
-        if (!editor) return;
-        editor._buildFromInput();
-      },
-    );
+    // ``Build from Input`` — rebuilds keys_store from the values echoed
+    // by Python execute (``baked_keys``). No-op until the workflow has
+    // run with the baked_keys slot wired.
+    node.addWidget('button', 'Build from Input', null, () => {
+      node.timelineEditor?._buildFromInput();
+    });
 
     const host = document.createElement('div');
     host.className = 'timelineanim-host';
 
-    // Widget height tracked as a closure variable, mutated only by
-    // the user's resize gesture (node.onResize). getHeight returns
-    // it as-is — stable across paint passes, no feedback loop with
-    // the layout engine. Editor has more widgets (5 number + 1
-    // button) than the viewer so we reserve more vertical space.
-    const EDITOR_RESERVED = 180;  // header + 5 widget rows + button row
-    const EDITOR_MIN_H = 220;
-    let widgetHeight = 460;
-
+    // Floor — the curve editor needs a usable interactive area; 50px
+    // (the ComfyUI default) is unusable. Still growable above.
     node.timelineWidget = node.addDOMWidget(
       node.comfyClass,
       'TimelineAnimationWidget',
@@ -105,38 +104,12 @@ app.registerExtension({
       {
         serialize: false,
         hideOnZoom: false,
-        getMinHeight: () => EDITOR_MIN_H,
-        getHeight: () => widgetHeight,
+        getMinHeight: () => 320,
       },
     );
 
-    node.setSize([820, 600]);
+    node.setSize([820, 520]);
 
-    // Drive widgetHeight + canvases from the node's real size. One-
-    // way flow: node.size → widget → canvas. getHeight reads a plain
-    // variable, never node.size, so there's no circular dependency.
-    const origOnResize = node.onResize;
-    node.onResize = function (size) {
-      if (origOnResize) origOnResize.call(this, size);
-      const next = Math.max(EDITOR_MIN_H, (size?.[1] ?? 460) - EDITOR_RESERVED);
-      if (next !== widgetHeight) {
-        widgetHeight = next;
-        if (this.timelineWidget) this.timelineWidget.computedHeight = next;
-      }
-      requestAnimationFrame(() => {
-        this.timelineEditor?._syncCanvasSize();
-      });
-    };
-    if (typeof node.onResize === 'function') {
-      node.onResize(node.size);
-    }
-
-    // Construct synchronously (matches FPT_VisualCrop /
-    // FPT_PointTracker pattern). Schema widgets are populated on
-    // node.widgets before nodeCreated fires; the DOM widget host
-    // is already attached. Constructing here means freshly-added
-    // nodes get their canvas immediately — onConfigure only fires
-    // for workflow-loaded or duplicated nodes.
     try {
       node.timelineEditor = new TimelineAnimationEditor(node);
     } catch (e) {
@@ -144,17 +117,11 @@ app.registerExtension({
     }
 
     // Workflow-load path: ComfyUI deserializes widget values AFTER
-    // nodeCreated, so the initial constructor used defaults.
-    // Reconstruct on onConfigure to pick up the saved keys_store /
-    // start_frame / end_frame. Listeners stored on the node
-    // (_timelineAnimListener, _timelineAnimKeyListener) are
-    // replaced by the new instance's setup methods; the prior
-    // instance's ResizeObserver + drag listeners are cleared via
-    // _dispose so they don't keep observing the orphan.
+    // nodeCreated, so reconstruct on onConfigure to pick up the saved
+    // keys_store. _dispose unsubscribes the prior instance's model
+    // listeners + unregisters its curve so the replacement is clean.
     chainCallback(node, 'onConfigure', function () {
-      if (this.timelineEditor?._dispose) {
-        this.timelineEditor._dispose();
-      }
+      this.timelineEditor?._dispose?.();
       try {
         this.timelineEditor = new TimelineAnimationEditor(this);
       } catch (e) {
@@ -162,51 +129,27 @@ app.registerExtension({
       }
     });
 
-    // Capture the Python execute()'s ``ui={baked_keys: [...]}`` echo
-    // so the ``Build from Input`` button can rebuild keys without
-    // re-running the workflow. Each top-level ui value arrives as a
-    // flat list (ComfyUI's collation), so message.baked_keys is the
-    // exact array Python sent. Stash it on the node — the editor
-    // instance may be reconstructed by onConfigure later.
+    chainCallback(node, 'onResize', function () {
+      requestAnimationFrame(() => this.timelineEditor?._syncCanvasSize());
+    });
+
+    // Capture the Python execute()'s ``ui={baked_keys:[...]}`` echo so
+    // ``Build from Input`` can rebuild keys without re-running.
     chainCallback(node, 'onExecuted', function (message) {
       const keys = message?.baked_keys;
       const startEcho = message?.baked_start_frame?.[0];
       if (Array.isArray(keys) && keys.length > 0) {
         this._bakedKeysCache = {
           values: keys.map((v) => Number(v)),
-          // Snapshot the start_frame used at execute time so the
-          // build maps index 0 to the right absolute frame even
-          // if the user has changed start_frame since execution.
           startFrame: Number.isFinite(startEcho) ? startEcho : null,
         };
       }
     });
 
-    // Eagerly evict cross-node and document-level listeners when
-    // the node is removed from the graph. The lazy self-evict
-    // guards in interaction.js and _registerTimelineListener
-    // still cover bulk-clear cases (e.g. workflow load) where
-    // onRemoved may not fire reliably (audit critical #7).
+    // Tear down on graph removal — unsubscribe model, unregister curve,
+    // drop the document keydown listener interaction.js installed.
     chainCallback(node, 'onRemoved', function () {
-      if (this._timelineAnimListener) {
-        window.timelineAnim.listeners.delete(
-          this._timelineAnimListener,
-        );
-        this._timelineAnimListener = null;
-      }
-      if (this._timelineAnimKeyListener) {
-        document.removeEventListener(
-          'keydown', this._timelineAnimKeyListener,
-        );
-        this._timelineAnimKeyListener = null;
-      }
-      if (this.timelineEditor?.interaction) {
-        this.timelineEditor.interaction._hideContextMenu();
-        this.timelineEditor.interaction._detachDragListeners();
-      }
-      if (this.timelineEditor?._detachStripDragListeners) {
-        this.timelineEditor._detachStripDragListeners();
-      }
+      this.timelineEditor?._dispose?.();
     });
   },
 });
@@ -215,6 +158,9 @@ app.registerExtension({
 class TimelineAnimationEditor {
   constructor(node) {
     this.node = node;
+    const api = getTimeline();
+    this.model = api.model;
+    this.curves = api.curves;
 
     this.keysStoreWidget    = node.widgets.find((w) => w.name === 'keys_store');
     this.startFrameWidget   = node.widgets.find((w) => w.name === 'start_frame');
@@ -223,40 +169,52 @@ class TimelineAnimationEditor {
     this.minValueWidget     = node.widgets.find((w) => w.name === 'min_value');
     this.maxValueWidget     = node.widgets.find((w) => w.name === 'max_value');
 
-    this.startFrame   = this.startFrameWidget?.value   ?? 0;
-    this.endFrame     = this.endFrameWidget?.value     ?? 100;
-    this.currentFrame = this.currentFrameWidget?.value ?? 0;
-    this.minValue     = this.minValueWidget?.value     ?? 0.0;
-    this.maxValue     = this.maxValueWidget?.value     ?? 1.0;
+    // Range + playhead now come from the global model. Mirror the
+    // current model state into the editor and into the hidden widgets
+    // Python execute() reads.
+    this.startFrame   = this.model.animStart;
+    this.endFrame     = this.model.animEnd;
+    this.currentFrame = this.model.currentFrame;
+    this._mirrorWidget(this.startFrameWidget, this.startFrame);
+    this._mirrorWidget(this.endFrameWidget, this.endFrame);
+    this._mirrorWidget(this.currentFrameWidget, this.currentFrame);
+
+    this.minValue = this.minValueWidget?.value ?? 0.0;
+    this.maxValue = this.maxValueWidget?.value ?? 1.0;
 
     this.curve = this._parseCurve(this.keysStoreWidget?.value);
     // Selection holds direct references to key objects in
-    // ``this.curve.keys``; sorting the array preserves references
-    // so selection survives drag-induced reorders. Marquee /
-    // box-zoom rects are ephemeral overlay state owned by the
-    // Interaction class but read by the renderer via ``_render``.
+    // ``this.curve.keys``; sorting preserves references so selection
+    // survives drag-induced reorders.
     this.selection = new Set();
     this.marqueeRect = null;
     this.boxZoomRect = null;
-    this._buildDOM();
-    // Restore the persisted view if the JSON had one and it's well-
-    // formed; otherwise frame-all to fit the curve. Don't persist
-    // on initial first-paint — it's not a user action and would
-    // dirty the workflow on every reload.
-    if (!this._restoreView(this.curve.view)) {
-      this._computeAutoFrameView();
+    // Acquire resources (DOM, interaction listeners, model listeners,
+    // curve registration) under a guard: if any step throws, tear down
+    // whatever was set up so a partial build can't orphan its model/
+    // document listeners on the singleton (which would leak the dead
+    // editor on every failed reconfigure).
+    try {
+      this._buildDOM();
+      if (!this._restoreView(this.curve.view)) {
+        this._computeAutoFrameView();
+      }
+      this._render();
+      this.interaction = new Interaction(this);
+      this._wireWidgetCallbacks();
+      this._registerCurve();
+      this._subscribeModel();
+      // Force a re-render after layout settles (ComfyUI's DOM widget
+      // host can be unsized at construction time).
+      requestAnimationFrame(() => this._render());
+    } catch (e) {
+      this._dispose();
+      throw e;
     }
-    this._render();
-    this.interaction = new Interaction(this);
-    this._wireWidgetCallbacks();
-    this._attachTimelineStripHandlers();
-    this._registerTimelineListener();
-    // Force a re-render after layout settles. ComfyUI's DOM widget
-    // host can be unsized at construction time (zero CSS height),
-    // and some browsers don't preserve canvas pixel-buffer content
-    // through CSS-size transitions cleanly. Painting on the next
-    // frame guarantees the canvas is laid out before we draw.
-    requestAnimationFrame(() => this._render());
+  }
+
+  _mirrorWidget(widget, value) {
+    if (widget) widget.value = value;
   }
 
   _parseCurve(json) {
@@ -288,10 +246,9 @@ class TimelineAnimationEditor {
   }
 
   _defaultCurve() {
-    // Mirrors Python's _default_keys: ramp from min_value at
-    // start_frame to max_value at end_frame with auto tangents,
-    // so first paint stays inside the visible value range and the
-    // 2-key Catmull-Rom fall-through gives a linear-equivalent curve.
+    // Ramp from min_value at the anim-range start to max_value at the
+    // anim-range end with auto tangents (2-key Catmull-Rom collapses to
+    // linear). Mirrors Python's _default_keys.
     return {
       keys: [
         { frame: this.startFrame, value: this.minValue, in_type: 'auto', out_type: 'auto' },
@@ -305,80 +262,38 @@ class TimelineAnimationEditor {
     const host = this.node.timelineWidget.element;
     host.innerHTML = '';
 
-    // Initial sizes — ``_syncCanvasSize`` overwrites them once the
-    // host is laid out so the pixel buffer matches the rendered
-    // CSS size. Without that sync the host's ``width: 100%`` CSS
-    // would stretch the canvas element to the node width while the
-    // buffer stayed at these attribute values, making content
-    // visibly distort on node selection / resize.
     this.curveCanvas = document.createElement('canvas');
     this.curveCanvas.className = 'timelineanim-curve-canvas';
     this.curveCanvas.width = 800;
     this.curveCanvas.height = 400;
 
-    this.timelineCanvas = document.createElement('canvas');
-    this.timelineCanvas.className = 'timelineanim-strip-canvas';
-    this.timelineCanvas.width = 800;
-    this.timelineCanvas.height = 28;
-
     host.appendChild(this.curveCanvas);
-    host.appendChild(this.timelineCanvas);
 
-    this.renderer = new CanvasRenderer(this.curveCanvas, this.timelineCanvas);
+    this.renderer = new CanvasRenderer(this.curveCanvas);
 
-    // Observe the host. When ComfyUI resizes the widget container,
-    // recompute the canvases' size to fill it (strip stays fixed,
-    // curve canvas absorbs the rest). Watching canvases directly
-    // wouldn't fire on host resizes because their CSS height is
-    // unset.
-    this._host = host;
     if (typeof ResizeObserver !== 'undefined') {
       this._resizeObserver = new ResizeObserver(() => this._syncCanvasSize());
-      this._resizeObserver.observe(host);
+      this._resizeObserver.observe(this.curveCanvas);
     }
     queueMicrotask(() => this._syncCanvasSize());
   }
 
   _syncCanvasSize() {
-    if (!this._host) return;
-    const rect = this._host.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return;
-    const padX = 16;   // host padding 8px each side
-    const padY = 12;   // host padding 6px top + 6px bottom
-    const stripH = 28;
-    const stripMargin = 2;
-    const innerW = Math.max(1, Math.round(rect.width - padX));
-    const innerH = Math.max(1, Math.round(rect.height - padY));
-    const curveH = Math.max(40, innerH - stripH - stripMargin);
-
-    let changed = false;
-    if (
-      this.curveCanvas.width !== innerW ||
-      this.curveCanvas.height !== curveH
-    ) {
-      this.curveCanvas.width = innerW;
-      this.curveCanvas.height = curveH;
-      this.curveCanvas.style.height = curveH + 'px';
-      changed = true;
+    if (this._disposed) return;
+    const r = this.curveCanvas.getBoundingClientRect();
+    if (r.width > 0 && r.height > 0) {
+      const w = Math.max(1, Math.round(r.width));
+      const h = Math.max(1, Math.round(r.height));
+      if (w !== this.curveCanvas.width || h !== this.curveCanvas.height) {
+        this.curveCanvas.width = w;
+        this.curveCanvas.height = h;
+        this._render();
+      }
     }
-    if (
-      this.timelineCanvas.width !== innerW ||
-      this.timelineCanvas.height !== stripH
-    ) {
-      this.timelineCanvas.width = innerW;
-      this.timelineCanvas.height = stripH;
-      this.timelineCanvas.style.height = stripH + 'px';
-      changed = true;
-    }
-    if (changed) this._render();
   }
 
   _dispose() {
     this._disposed = true;
-    // Cancel any pending rAF and re-arm the scheduled flag so a
-    // later _render call on this orphan would no-op. Without the
-    // cancel + gate, queued callbacks fire on the detached instance
-    // and paint the (now stale) renderer one extra frame.
     if (this._rafHandle) {
       cancelAnimationFrame(this._rafHandle);
       this._rafHandle = null;
@@ -388,12 +303,17 @@ class TimelineAnimationEditor {
       this._resizeObserver.disconnect();
       this._resizeObserver = null;
     }
+    this._unsubscribeModel();
+    this._unregisterCurve();
     if (this.interaction) {
       this.interaction._hideContextMenu?.();
       this.interaction._detachDragListeners?.();
     }
-    if (this._detachStripDragListeners) {
-      this._detachStripDragListeners();
+    // interaction.js installs a document-level keydown listener stored
+    // on the node; drop it so it doesn't pump into a detached editor.
+    if (this.node?._timelineAnimKeyListener) {
+      document.removeEventListener('keydown', this.node._timelineAnimKeyListener);
+      this.node._timelineAnimKeyListener = null;
     }
   }
 
@@ -415,10 +335,6 @@ class TimelineAnimationEditor {
   }
 
   _computeAutoFrameView() {
-    // 5% padding on X (>=1 frame), 10% on Y. Visible range expands
-    // to at least cover [start_frame, end_frame] x [min_value,
-    // max_value] so a freshly-loaded node always shows the playable
-    // range, not just the keys.
     const frames = this.curve.keys.map((k) => k.frame);
     const values = this.curve.keys.map((k) => k.value);
     const fmin = Math.min(...frames, this.startFrame);
@@ -452,27 +368,65 @@ class TimelineAnimationEditor {
       view: this.view,
     });
     this.keysStoreWidget.value = blob;
-    // Mirror onto curve.view so re-parsing the widget value (e.g.
-    // after a workflow save) reconstructs the same view we just
-    // wrote out.
     this.curve.view = { ...this.view };
+    // Publish the edited keys to the CurveStore so the global bar's
+    // ticks repaint.
+    this._syncCurveToStore();
   }
 
-  // Coalesce multiple synchronous state changes (pan + wheel zoom +
-  // tangent drag in the same frame, several broadcasts on one
-  // mousemove, etc.) into a single paint per browser frame. Without
-  // this, a fast pan during a key drag with a few cross-node
-  // listeners chains 5+ paints per mousemove, all rendering the
-  // exact same final state. rAF caps it to one.
+  // ---- CurveStore registration -----------------------------------
+
+  _registerCurve() {
+    this._storeCurve = new Curve(this.curve.keys);
+    this.curves.register(this.node.id, this._storeCurve);
+  }
+
+  _syncCurveToStore() {
+    if (!this._storeCurve) return;
+    this._storeCurve.setKeys(this.curve.keys);
+    this.curves.touch(this.node.id);
+  }
+
+  _unregisterCurve() {
+    if (this._storeCurve) {
+      this.curves.unregister(this.node.id);
+      this._storeCurve = null;
+    }
+  }
+
+  // ---- model subscription ----------------------------------------
+
+  _subscribeModel() {
+    this._onModelFrame = (e) => {
+      this.currentFrame = e.detail.frame;
+      this._mirrorWidget(this.currentFrameWidget, this.currentFrame);
+      this._render();
+    };
+    this._onModelRange = (e) => {
+      this.startFrame = e.detail.animStart;
+      this.endFrame = e.detail.animEnd;
+      this._mirrorWidget(this.startFrameWidget, this.startFrame);
+      this._mirrorWidget(this.endFrameWidget, this.endFrame);
+      this._render();
+    };
+    this.model.addEventListener('frame', this._onModelFrame);
+    this.model.addEventListener('range', this._onModelRange);
+  }
+
+  _unsubscribeModel() {
+    if (this._onModelFrame) this.model.removeEventListener('frame', this._onModelFrame);
+    if (this._onModelRange) this.model.removeEventListener('range', this._onModelRange);
+    this._onModelFrame = null;
+    this._onModelRange = null;
+  }
+
+  // ---- render ----------------------------------------------------
+
   _render() {
     if (this._renderScheduled) return;
     this._renderScheduled = true;
     this._rafHandle = requestAnimationFrame(() => {
       this._rafHandle = null;
-      // _disposed gate: if the instance was torn down between schedule
-      // and rAF firing, skip the paint. Hitting renderer.render() on a
-      // detached canvas isn't crashing, but it's wasted work and would
-      // pin the orphan via the closure for one extra frame.
       if (this._disposed) return;
       this._renderScheduled = false;
       this._renderNow();
@@ -492,7 +446,7 @@ class TimelineAnimationEditor {
     });
   }
 
-  // ---- selection --------------------------------------------------
+  // ---- selection -------------------------------------------------
 
   _setSelection(keys) {
     this.selection = new Set(keys);
@@ -516,26 +470,16 @@ class TimelineAnimationEditor {
     this._render();
   }
 
-  // ---- key insert / delete ----------------------------------------
+  // ---- key insert / delete ---------------------------------------
 
   _sampleCurveAt(frame) {
-    // Tangent-aware sampling so the inserted key lies ON the
-    // rendered Hermite curve, not on a phantom linear projection
-    // (audit critical #5).
     return sampleAt(this.curve.keys, frame);
   }
 
   _insertKeyAt(frame) {
     const intFrame = Math.round(frame);
-    // Round existing frames before comparison so a key at e.g.
-    // frame 2.0000001 (possible if hand-edited or written by
-    // another tool) doesn't sneak past as a non-duplicate (audit
-    // important #9).
     if (this.curve.keys.some((k) => Math.round(k.frame) === intFrame)) return null;
     const value = this._sampleCurveAt(intFrame);
-    // Inserted keys default to ``auto`` so they blend into the
-    // existing curve via Catmull-Rom; user can change via the
-    // right-click tangent menu.
     const newKey = { frame: intFrame, value, in_type: 'auto', out_type: 'auto' };
     this.curve.keys.push(newKey);
     this.curve.keys.sort((a, b) => a.frame - b.frame);
@@ -544,15 +488,7 @@ class TimelineAnimationEditor {
     return newKey;
   }
 
-  // ---- build curve from baked input list ---------------------------
-
   _buildFromInput() {
-    // Read the latest baked_keys echoed by Python execute (cached
-    // on the LiteGraph node by the onExecuted chainCallback). Each
-    // index becomes a key at ``baseFrame + index`` with linear
-    // tangents — linear preserves the input shape exactly (auto
-    // would overshoot between samples). The user can switch
-    // individual keys' tangents afterwards via the right-click menu.
     const cache = this.node?._bakedKeysCache;
     if (!cache || !Array.isArray(cache.values) || cache.values.length === 0) {
       console.warn(
@@ -562,26 +498,17 @@ class TimelineAnimationEditor {
       );
       return;
     }
-
-    // Anchor index 0 at the start_frame used at execute time. Falls
-    // back to the current widget value if Python didn't echo it
-    // (older execute path or unwired baked_keys — neither should
-    // happen given the cache check above, but the fallback is cheap).
     const baseFrame = Number.isFinite(cache.startFrame)
       ? cache.startFrame
       : this.startFrame;
-
     const newKeys = cache.values.map((v, i) => ({
       frame: baseFrame + i,
       value: Number(v),
       in_type: 'linear',
       out_type: 'linear',
     }));
-
     this.curve.keys = newKeys;
     this.selection = new Set();
-    // Reframe the view onto the new data — the input range may be
-    // very different from whatever the user had previously authored.
     this._computeAutoFrameView();
     this._render();
     this._persist();
@@ -590,8 +517,6 @@ class TimelineAnimationEditor {
   _deleteSelected() {
     if (this.selection.size === 0) return;
     const remaining = this.curve.keys.filter((k) => !this.selection.has(k));
-    // Brief: forbid deleting the last 2 keys. A curve with fewer
-    // than 2 keys is degenerate (no segment to interpolate).
     if (remaining.length < 2) {
       console.warn(
         'TimelineAnimation: refusing to delete — would leave fewer than 2 keys.',
@@ -604,74 +529,64 @@ class TimelineAnimationEditor {
     this._persist();
   }
 
-  // ---- Phase 6: timeline strip + cross-node sync ------------------
+  // ---- bar-driven key edits (dope-sheet on the global bar) --------
+  //
+  // The global Timeline bar renders this curve's keys as ticks and lets
+  // the user retime (drag L/R) or delete them there. The bar finds this
+  // editor by node id (== curveId in the CurveStore) and calls these so
+  // the editor stays the single authority for the data, the 2D view, and
+  // persistence. Moves are applied live (no persist) and committed once
+  // on pointer-up via barCommit(); deletes commit immediately.
 
-  setCurrentFrame(frame, broadcast) {
-    this.currentFrame = frame;
-    if (this.currentFrameWidget) this.currentFrameWidget.value = frame;
-    this._render();
-    if (broadcast) {
-      window.timelineAnim.setCurrentFrame(frame, this);
-    }
+  hasKeyAtFrame(frame) {
+    const f = Math.round(frame);
+    return this.curve.keys.some((k) => Math.round(k.frame) === f);
   }
 
-  setStartFrame(start, broadcast) {
-    // start_frame is a LABEL OFFSET — changing it shifts the strip's
-    // labels but must NOT change which curve values get emitted.
-    // Apply the same delta to end_frame and current_frame so the
-    // strip's span and the playhead's relative position both stay
-    // constant. The user's intent: "just for visualization, not for
-    // the iteration". (Keys are stored in absolute frame coords
-    // and stay put — the curve shape WOULD change relative to the
-    // new range; the user manages that explicitly via key edits if
-    // they care.)
-    const delta = start - this.startFrame;
-    if (delta === 0) return;
-    this.startFrame   = start;
-    this.endFrame    += delta;
-    this.currentFrame += delta;
-    if (this.startFrameWidget)   this.startFrameWidget.value   = this.startFrame;
-    if (this.endFrameWidget)     this.endFrameWidget.value     = this.endFrame;
-    if (this.currentFrameWidget) this.currentFrameWidget.value = this.currentFrame;
+  // Move the key at fromFrame to toFrame, merging onto (replacing) any
+  // key already on the target. Live: re-renders + re-syncs the store so
+  // the bar ticks track, but does NOT persist. Returns true if it moved.
+  barMoveKey(fromFrame, toFrame) {
+    const from = Math.round(fromFrame);
+    const to = Math.round(toFrame);
+    if (from === to) return false;
+    const k = this.curve.keys.find((kk) => Math.round(kk.frame) === from);
+    if (!k) return false;
+    this.curve.keys = this.curve.keys.filter(
+      (kk) => kk === k || Math.round(kk.frame) !== to,
+    );
+    k.frame = to;
+    this.curve.keys.sort((a, b) => a.frame - b.frame);
     this._render();
-    if (broadcast) {
-      window.timelineAnim.setStartFrame(start, this);
-    }
+    this._syncCurveToStore();
+    return true;
   }
 
-  setEndFrame(end) {
-    // Local-only — end_frame is per-node (the curve's output domain
-    // length). Editing it doesn't broadcast; users manage the
-    // viewer's end implicitly through image_count.
-    this.endFrame = end;
-    if (this.endFrameWidget) this.endFrameWidget.value = end;
+  // Delete the key at frame, keeping the curve's minimum of 2 keys.
+  // Commits immediately (a delete is a discrete action). Returns true
+  // if a key was removed.
+  barDeleteKey(frame) {
+    const f = Math.round(frame);
+    const remaining = this.curve.keys.filter((k) => Math.round(k.frame) !== f);
+    if (remaining.length === this.curve.keys.length) return false;
+    if (remaining.length < 2) return false;
+    this.curve.keys = remaining;
+    this.selection = new Set();
     this._render();
+    this._persist();
+    return true;
   }
+
+  // Flush a run of live barMoveKey edits to keys_store + the store.
+  barCommit() {
+    this._persist();
+  }
+
+  // ---- widget callbacks (per-node value range only) ---------------
 
   _wireWidgetCallbacks() {
-    // LiteGraph fires the widget's ``callback`` when the user edits
-    // its value via the node header (separate from the JS-canvas
-    // input path). We mirror those edits into editor state and
-    // broadcast start_frame / current_frame so other timeline-aware
-    // nodes stay in sync. end_frame is per-node and doesn't sync.
-    if (this.startFrameWidget) {
-      this.startFrameWidget.callback = () => this.setStartFrame(
-        this.startFrameWidget.value, true,
-      );
-    }
-    if (this.endFrameWidget) {
-      this.endFrameWidget.callback = () => this.setEndFrame(
-        this.endFrameWidget.value,
-      );
-    }
-    if (this.currentFrameWidget) {
-      this.currentFrameWidget.callback = () => this.setCurrentFrame(
-        this.currentFrameWidget.value, true,
-      );
-    }
-    // min/max value edits don't go through the cross-node registry
-    // (they're per-node concerns) but still need a re-render so the
-    // axis labels and clamp behaviour update.
+    // start/end/current are model-driven (hidden) — no callbacks. Only
+    // the per-curve value range stays node-local.
     if (this.minValueWidget) {
       this.minValueWidget.callback = () => {
         this.minValue = this.minValueWidget.value;
@@ -684,80 +599,5 @@ class TimelineAnimationEditor {
         this._render();
       };
     }
-  }
-
-  _stripEventToFrame(e) {
-    const rect = this.timelineCanvas.getBoundingClientRect();
-    const cssX = e.clientX - rect.left;
-    const canvasX = cssX * (this.timelineCanvas.width / rect.width);
-    const span = this.endFrame - this.startFrame;
-    if (span <= 0) return this.startFrame;
-    // Strip extent is [start_frame, end_frame] — fixed by the
-    // user's curve domain widgets. Clamp t so dragging the strip
-    // can't push currentFrame outside that range. To scrub past
-    // end_frame the user widens end_frame.
-    const t = Math.max(0, Math.min(1, canvasX / this.timelineCanvas.width));
-    return Math.round(this.startFrame + t * span);
-  }
-
-  _attachTimelineStripHandlers() {
-    // Strip drag uses document-level mousemove/mouseup once the
-    // drag starts so it survives the cursor leaving the strip
-    // canvas — same fix as the curve canvas (audit critical #1).
-    const onDown = (e) => {
-      if (e.button !== 0) return;
-      e.preventDefault();
-      this._stripDragging = true;
-      this.setCurrentFrame(this._stripEventToFrame(e), true);
-      this._stripDocMove = (ev) => {
-        if (!this._stripDragging) return;
-        this.setCurrentFrame(this._stripEventToFrame(ev), true);
-      };
-      this._stripDocUp = () => this._detachStripDragListeners();
-      document.addEventListener('mousemove', this._stripDocMove);
-      document.addEventListener('mouseup',   this._stripDocUp);
-    };
-    this.timelineCanvas.addEventListener('mousedown', onDown);
-  }
-
-  _detachStripDragListeners() {
-    this._stripDragging = false;
-    if (this._stripDocMove) {
-      document.removeEventListener('mousemove', this._stripDocMove);
-      document.removeEventListener('mouseup',   this._stripDocUp);
-      this._stripDocMove = null;
-      this._stripDocUp = null;
-    }
-  }
-
-  _registerTimelineListener() {
-    // Replace any prior listener owned by this LiteGraph node —
-    // when onConfigure fires twice (workflow reload, future reset
-    // button) we'd otherwise leak the previous instance's listener
-    // and pump updates into a detached editor (gotcha #3 + #4 from
-    // the brief). Same pattern as v2's _registerTimelineListener.
-    if (this.node._timelineAnimListener) {
-      window.timelineAnim.listeners.delete(
-        this.node._timelineAnimListener,
-      );
-    }
-    const listener = (evt) => {
-      if (evt.source === this) return;
-      // Stale-node self-evict: ComfyUI doesn't fire teardown when
-      // nodes are deleted from the graph.
-      if (!this.node || !app.graph?._nodes_by_id?.[this.node.id]) {
-        window.timelineAnim.listeners.delete(listener);
-        return;
-      }
-      if (evt.type === 'current') {
-        this.setCurrentFrame(evt.value, false);
-      } else if (evt.type === 'start') {
-        // Apply the same delta locally — keeps strip span and
-        // playhead position constant while labels shift.
-        this.setStartFrame(evt.value, false);
-      }
-    };
-    this.node._timelineAnimListener = listener;
-    window.timelineAnim.listeners.add(listener);
   }
 }

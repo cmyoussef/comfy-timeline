@@ -15,11 +15,14 @@ import {
 const TANGENT_HANDLE_LEN_PX = 40;
 
 export class CanvasRenderer {
-  constructor(curveCanvas, timelineCanvas) {
+  // Curve-canvas only. The timeline strip was removed in the global-
+  // timeline refactor — scrubbing now lives on the global bottom-panel
+  // bar (global_timeline.js). The curve canvas still draws the
+  // out-of-range overlay and the current-frame playhead line using the
+  // startFrame/endFrame/currentFrame the editor mirrors from the model.
+  constructor(curveCanvas) {
     this.curveCanvas = curveCanvas;
     this.curveCtx = curveCanvas.getContext('2d');
-    this.timelineCanvas = timelineCanvas;
-    this.timelineCtx = timelineCanvas.getContext('2d');
   }
 
   render({ curve, view, startFrame, endFrame, currentFrame,
@@ -28,7 +31,6 @@ export class CanvasRenderer {
       curve, view, selection, marqueeRect, boxZoomRect,
       startFrame, endFrame, currentFrame,
     );
-    this._drawTimelineStrip(startFrame, endFrame, currentFrame);
   }
 
   _drawCurveCanvas(curve, view, selection, marqueeRect, boxZoomRect,
@@ -286,58 +288,6 @@ export class CanvasRenderer {
     ctx.restore();
   }
 
-  _drawTimelineStrip(startFrame, endFrame, currentFrame) {
-    const ctx = this.timelineCtx;
-    const w = this.timelineCanvas.width;
-    const h = this.timelineCanvas.height;
-
-    ctx.fillStyle = '#1a1a1a';
-    ctx.fillRect(0, 0, w, h);
-    ctx.strokeStyle = '#444';
-    ctx.lineWidth = 1;
-    ctx.strokeRect(0.5, 0.5, w - 1, h - 1);
-
-    // Strip extent is the curve's output domain — fixed by the
-    // user's [start_frame, end_frame] widgets. Doesn't auto-grow.
-    const span = endFrame - startFrame;
-    if (span <= 0) return;
-
-    const labels = computeStripLabels(startFrame, endFrame, w);
-    ctx.strokeStyle = 'rgba(255,255,255,0.2)';
-    ctx.fillStyle = 'rgba(255,255,255,0.7)';
-    ctx.font = '9px monospace';
-    ctx.textBaseline = 'top';
-    ctx.textAlign = 'left';
-    for (const { x, frame } of labels) {
-      const px = Math.round(x) + 0.5;
-      ctx.beginPath();
-      ctx.moveTo(px, 0);
-      ctx.lineTo(px, h);
-      ctx.stroke();
-      ctx.fillText(String(frame), px + 2, 2);
-    }
-
-    // Playhead — drag + cross-node sync via window.timelineAnim.
-    // Visually clamp to strip edges if currentFrame is outside
-    // [start, end] (e.g. a peer node broadcast a frame outside our
-    // local domain). The text frame number remains accurate via
-    // the widget; only the on-strip glyph clamps.
-    const t = Math.max(0, Math.min(1, (currentFrame - startFrame) / span));
-    const px = t * w;
-    ctx.strokeStyle = 'rgba(255,200,0,1)';
-    ctx.fillStyle = 'rgba(255,200,0,0.85)';
-    ctx.lineWidth = 1.5;
-    ctx.beginPath();
-    ctx.moveTo(Math.round(px) + 0.5, 0);
-    ctx.lineTo(Math.round(px) + 0.5, h);
-    ctx.stroke();
-    ctx.beginPath();
-    ctx.moveTo(px - 5, 0);
-    ctx.lineTo(px + 5, 0);
-    ctx.lineTo(px, 6);
-    ctx.closePath();
-    ctx.fill();
-  }
 }
 
 
@@ -367,31 +317,4 @@ function formatValue(v, step) {
   if (step >= 0.1)  return v.toFixed(1);
   if (step >= 0.01) return v.toFixed(2);
   return v.toFixed(3);
-}
-
-// Same shape as v2's smart-spacing — keep ~6-12 labels regardless
-// of the absolute frame range. Integer-only here is appropriate
-// because the strip's domain is whole-shot frames, not fractional.
-function computeStripLabels(startFrame, endFrame, width) {
-  const span = endFrame - startFrame;
-  if (span <= 0) return [];
-  const target = 8;
-  const rawStep = Math.max(1, Math.round(span / target));
-  const niceSteps = [1, 2, 5, 10, 25, 50, 100, 250, 500, 1000];
-  let step = niceSteps[niceSteps.length - 1];
-  for (const s of niceSteps) {
-    if (s >= rawStep) { step = s; break; }
-  }
-  // Align the first label to the step grid so negative or non-step-
-  // aligned startFrames produce evenly-spaced ticks.
-  const firstLabel = Math.ceil(startFrame / step) * step;
-  const labels = [];
-  for (let f = firstLabel; f <= endFrame; f += step) {
-    const t = (f - startFrame) / span;
-    labels.push({ x: t * width, frame: f });
-  }
-  if (labels.length === 0 || labels[labels.length - 1].frame !== endFrame) {
-    labels.push({ x: width, frame: endFrame });
-  }
-  return labels;
 }

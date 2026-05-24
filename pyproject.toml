@@ -3,9 +3,9 @@ requires = ["setuptools>=61", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "timelineanim"
-version = "0.1.0"
-description = "ComfyUI custom node — Maya Graph Editor-style timeline animation curve editor."
+name = "comfyui-timeline"
+version = "1.0.0"
+description = "Maya-style global timeline for ComfyUI — a shared bottom-panel bar (scrub, range, transport, keyframe dope-sheet) + curve editor + frame-accurate viewer, with a public JS & Python API any node can connect to."
 requires-python = ">=3.10"
 license = { text = "MIT" }
 authors = [
@@ -14,7 +14,8 @@ authors = [
 dependencies = []
 
 [project.urls]
-Repository = "https://github.com/dneg/comfyui-timeline-animation"
+Homepage = "https://github.com/FemtoStudio/comfyui-timeline"
+Repository = "https://github.com/FemtoStudio/comfyui-timeline"
 
 [project.optional-dependencies]
 test = [
@@ -26,8 +27,8 @@ test = [
 # otherwise (the file is also ignored at runtime by ComfyUI's loader,
 # which discovers nodes via __init__.py / comfy_entrypoint).
 [tool.comfy]
-PublisherId = "dneg"
-DisplayName = "Timeline Animation"
+PublisherId = "FemtoStudio"
+DisplayName = "ComfyTimeline"
 requires-comfyui = ">=0.3.0"
 
 [tool.setuptools.packages.find]

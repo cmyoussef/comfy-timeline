@@ -231,19 +231,26 @@ class TimelineAnimation(io.ComfyNode):
                 ),
                 io.Int.Input(
                     "start_frame",
-                    default=0, min=-0xffffffffffffffff, max=0xffffffffffffffff, step=1,
-                    tooltip="First frame of the playable range.",
+                    default=0, min=-9_007_199_254_740_991, max=9_007_199_254_740_991, step=1,
+                    control_after_generate=False,
+                    tooltip="First frame of the playable range. Driven by "
+                            "the global Timeline bar (anim-range start); "
+                            "hidden on the node.",
                 ),
                 io.Int.Input(
                     "end_frame",
-                    default=100, min=-0xffffffffffffffff, max=0xffffffffffffffff, step=1,
-                    tooltip="Last frame of the playable range (inclusive).",
+                    default=100, min=-9_007_199_254_740_991, max=9_007_199_254_740_991, step=1,
+                    control_after_generate=False,
+                    tooltip="Last frame of the playable range (inclusive). "
+                            "Driven by the global Timeline bar (anim-range "
+                            "end); hidden on the node.",
                 ),
                 io.Int.Input(
                     "current_frame",
-                    default=0, min=-0xffffffffffffffff, max=0xffffffffffffffff, step=1,
-                    tooltip="Display-only playhead position. Bound by "
-                            "the timeline strip; does NOT alter output.",
+                    default=0, min=-9_007_199_254_740_991, max=9_007_199_254_740_991, step=1,
+                    control_after_generate=False,
+                    tooltip="Display-only playhead position. Driven by the "
+                            "global Timeline bar; does NOT alter output.",
                 ),
                 io.Float.Input(
                     "min_value",

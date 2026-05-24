@@ -29,14 +29,13 @@ logger = logging.getLogger(__name__)
 _DESCRIPTION = (
     "Frontend-only image-sequence viewer.\n\n"
     "Wire an IMAGE batch into `images`. The viewer displays one "
-    "frame at a time based on the shared timeline playhead "
-    "(`window.timelineAnim.currentFrame`). Image at index 0 "
-    "corresponds to `start_frame`; subsequent images map to "
-    "`start_frame + N`. Out-of-range frames clamp to the nearest "
-    "edge image.\n\n"
-    "`start_frame` and `current_frame` sync across all timeline-"
-    "animation nodes in the graph — drag the strip on either node "
-    "and the others mirror live."
+    "frame at a time, driven by the global ComfyTimeline playhead "
+    "(the bottom-panel Timeline bar). Image at index 0 maps to the "
+    "anim-range start frame; subsequent images map to start+N. "
+    "Out-of-range frames clamp to the nearest edge image.\n\n"
+    "Open the Timeline bottom-panel tab to scrub, set the range, "
+    "and play back the sequence — every timeline-aware node follows "
+    "the same global playhead."
 )
 
 
@@ -56,16 +55,18 @@ class TimelineImageViewer(io.ComfyNode):
                 ),
                 io.Int.Input(
                     "start_frame",
-                    default=0, min=-0xffffffffffffffff, max=0xffffffffffffffff, step=1,
-                    tooltip="Frame number that maps to the first "
-                            "image in the batch. Synced across the "
-                            "graph via window.timelineAnim.",
+                    default=0, min=-9_007_199_254_740_991, max=9_007_199_254_740_991, step=1,
+                    control_after_generate=False,
+                    tooltip="Frame number that maps to the first image in "
+                            "the batch. Driven by the global Timeline bar "
+                            "(anim-range start); hidden on the node.",
                 ),
                 io.Int.Input(
                     "current_frame",
-                    default=0, min=-0xffffffffffffffff, max=0xffffffffffffffff, step=1,
-                    tooltip="Display-only playhead. Bound by the "
-                            "timeline strip; does NOT alter output.",
+                    default=0, min=-9_007_199_254_740_991, max=9_007_199_254_740_991, step=1,
+                    control_after_generate=False,
+                    tooltip="Display-only playhead. Driven by the global "
+                            "Timeline bar; does NOT alter output.",
                 ),
             ],
             outputs=[],
